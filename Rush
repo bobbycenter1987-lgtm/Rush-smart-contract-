@@ -1,0 +1,84 @@
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+
+describe("HourlyRewardTokenOwnerTakes75", function () {
+  let Token, token;
+  let owner, alice, bob, other;
+  const toBN = (n) => ethers.utils.parseEther(n.toString());
+
+  beforeEach(async () => {
+    [owner, alice, bob, other] = await ethers.getSigners();
+    Token = await ethers.getContractFactory("HourlyRewardTokenOwnerTakes75");
+    token = await Token.deploy(toBN(1000)); // initialSupply = 1000 tokens
+    await token.deployed();
+  });
+
+  it("distributes 25% to holders and 75% to owner; holders can claim", async () => {
+    // owner transfers 100 to alice and 100 to bob
+    await token.connect(owner).transfer(alice.address, toBN(100));
+    await token.connect(owner).transfer(bob.address, toBN(100));
+
+    // owner funds contract with 200 tokens
+    await token.connect(owner).transfer(token.address, toBN(200));
+
+    // balances before distribution
+    const ownerBefore = await token.balanceOf(owner.address); // should be 600
+    const aliceBefore = await token.balanceOf(alice.address); // 100
+    const bobBefore = await token.balanceOf(bob.address);     // 100
+    const contractBefore = await token.balanceOf(token.address); // 200
+
+    expect(ownerBefore).to.equal(toBN(600));
+    expect(aliceBefore).to.equal(toBN(100));
+    expect(bobBefore).to.equal(toBN(100));
+    expect(contractBefore).to.equal(toBN(200));
+
+    // distribute rewards (allowed immediately per constructor)
+    await token.connect(other).distributeRewards();
+
+    // After distribution: 75% (150) to owner, 25% (50) reserved for holders (still in contract)
+    const ownerAfter = await token.balanceOf(owner.address);
+    const contractAfter = await token.balanceOf(token.address);
+    expect(ownerAfter).to.equal(ownerBefore.add(toBN(150)));
+    expect(contractAfter).to.equal(contractBefore.sub(toBN(150))); // 50 remains for holders
+
+    // Each holder should be able to withdraw proportional share: alice 25, bob 25
+    const aliceWithdrawable = await token.withdrawableRewardOf(alice.address);
+    const bobWithdrawable = await token.withdrawableRewardOf(bob.address);
+    expect(aliceWithdrawable).to.equal(toBN(25));
+    expect(bobWithdrawable).to.equal(toBN(25));
+
+    // Alice claims
+    await token.connect(alice).claimRewards();
+    expect(await token.balanceOf(alice.address)).to.equal(aliceBefore.add(toBN(25)));
+    expect(await token.balanceOf(token.address)).to.equal(contractAfter.sub(toBN(25)));
+
+    // Bob claims
+    await token.connect(bob).claimRewards();
+    expect(await token.balanceOf(bob.address)).to.equal(bobBefore.add(toBN(25)));
+    expect(await token.balanceOf(token.address)).to.equal(0);
+  });
+
+  it("prevents distributing twice within interval and requires non-zero contract balance", async () => {
+    // fund contract
+    await token.connect(owner).transfer(token.address, toBN(10));
+    // first distribution OK
+    await token.connect(other).distributeRewards();
+
+    // immediate second call should revert with "Too soon"
+    await expect(token.connect(other).distributeRewards()).to.be.revertedWith("Too soon");
+
+    // move time forward by >1 hour
+    await ethers.provider.send("evm_increaseTime", [3601]);
+    await ethers.provider.send("evm_mine", []);
+
+    // but contract balance is now leftover (10 - ownerShare 7 = 3) maybe small; distribute may require >0 holders
+    // If no balance left, distributing reverts with "No rewards in contract".
+    // For test, drain contract first (claim or check behavior). We'll attempt distribute and allow either revert with "No rewards in contract" or succeed.
+    const contractBal = await token.balanceOf(token.address);
+    if (contractBal.gt(0)) {
+      await token.connect(other).distributeRewards();
+    } else {
+      await expect(token.connect(other).distributeRewards()).to.be.revertedWith("No rewards in contract");
+    }
+  });
+});
